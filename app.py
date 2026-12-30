@@ -1,31 +1,60 @@
-import fastf1
+import time
+from urllib.parse import quote
+
+import pandas as pd
 import plotly.graph_objects as go
+import requests
 import streamlit as st
 from plotly.subplots import make_subplots
 
 from onelap.core import compare, time_delta
 
+API = "https://api.openf1.org/v1/"
 
-@st.cache_resource(show_spinner="Loading session...")
-def session(year, event, kind):
-    s = fastf1.get_session(year, event, kind)
-    s.load(weather=False, messages=False)
-    return s
+
+@st.cache_data(show_spinner="Fetching from OpenF1...")
+def get(query):
+    time.sleep(0.4)  # free tier allows 3 requests per second
+    r = requests.get(API + query, timeout=30)
+    r.raise_for_status()
+    data = r.json()
+    if not data:
+        raise ValueError(f"no data for {query}")
+    return data
+
+
+def fastest_lap(session_key, code):
+    drivers = get(f"drivers?session_key={session_key}")
+    number = next((d["driver_number"] for d in drivers if d["name_acronym"] == code), None)
+    if number is None:
+        raise ValueError(f"no driver {code} in this session")
+    who = f"session_key={session_key}&driver_number={number}"
+    laps = [x for x in get(f"laps?{who}") if x["lap_duration"] and x["date_start"]]
+    best = min(laps, key=lambda x: x["lap_duration"])
+    start = pd.Timestamp(best["date_start"])
+    end = start + pd.Timedelta(seconds=best["lap_duration"])
+    car = pd.DataFrame(get(f"car_data?{who}&date>={quote(start.isoformat())}"
+                           f"&date<={quote(end.isoformat())}"))
+    t = pd.to_datetime(car.date, format="ISO8601") - start
+    step = t.dt.total_seconds().diff().fillna(t.iloc[0].total_seconds())
+    return pd.DataFrame(dict(
+        Time=t, Distance=(car.speed / 3.6 * step).cumsum(), Speed=car.speed,
+        Throttle=car.throttle, Brake=car.brake > 0, nGear=car.n_gear))
 
 
 st.title("One Lap")
-year = st.sidebar.number_input("Year", 2019, 2026, 2025)
-event = st.sidebar.text_input("Grand Prix", "Monza")
-kind = st.sidebar.selectbox("Session", ["Q", "R"])
+year = st.sidebar.number_input("Year", 2023, 2026, 2025)
+circuit = st.sidebar.text_input("Circuit", "Monza")
+kind = st.sidebar.selectbox("Session", ["Qualifying", "Race"])
 na = st.sidebar.text_input("Driver A", "VER").upper()
 nb = st.sidebar.text_input("Driver B", "NOR").upper()
 
 try:
-    s = session(year, event, kind)
-    a, b = (s.laps.pick_drivers(n).pick_fastest().get_car_data().add_distance()
-            for n in (na, nb))
+    key = get(f"sessions?year={year}&circuit_short_name={quote(circuit)}"
+              f"&session_name={kind}")[0]["session_key"]
+    a, b = fastest_lap(key, na), fastest_lap(key, nb)
 except Exception as e:
-    st.error(f"Couldn't load that lap. Check event and driver codes. ({e})")
+    st.error(f"Couldn't load that lap. ({e})")
     st.stop()
 
 rows = ["Speed", "Throttle", "Brake", "nGear"]
